@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+// Guided Filter Pass 3: Separable vertical box mean + closed-form (a, b) solve.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform readonly  image2D inMoments;
+layout(set = 0, binding = 1, rg32f)   uniform writeonly image2D abOut;
+
+layout(std140, set = 0, binding = 2) uniform GuidedRefineUniforms {
+    uint  width;
+    uint  height;
+    int   radius;
+    float eps;
+    uint  colorSpace;
+    float maskLowCut;
+    float maskHighCut;
+    uint  _pad0;
+} u;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= u.width || gid.y >= u.height) return;
+
+    int r = max(u.radius, 1);
+    int maxY = int(u.height) - 1;
+    int x = int(gid.x);
+    int cy = int(gid.y);
+
+    vec4 sum = vec4(0.0);
+    for (int dy = -r; dy <= r; ++dy) {
+        int sy = clamp(cy + dy, 0, maxY);
+        sum += imageLoad(inMoments, ivec2(x, sy));
+    }
+    vec4 m = sum / float(2 * r + 1);
+
+    float varI  = max(0.0, m.z - m.x * m.x);
+    float covIp = m.w - m.x * m.y;
+    float eps   = max(u.eps, 1e-6);
+
+    float a = covIp / (varI + eps);
+    float b = m.y - a * m.x;
+
+    imageStore(abOut, ivec2(gid), vec4(a, b, 0.0, 1.0));
+}

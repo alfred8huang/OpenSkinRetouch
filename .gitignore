@@ -1,0 +1,19 @@
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Build & conversion artifacts
+build/
+mediapipe_skin_seg/
+*.spv
+*.air
+*.metallib
+*.tflite
+*.mlpackage/
+*.mlmodelc/
+
+# Python / macOS
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store

@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+// Guided Filter Pass 4: Separable horizontal box mean on (a, b).
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rg32f) uniform readonly  image2D inAB;
+layout(set = 0, binding = 1, rg32f) uniform writeonly image2D outAB;
+
+layout(std140, set = 0, binding = 2) uniform GuidedRefineUniforms {
+    uint  width;
+    uint  height;
+    int   radius;
+    float eps;
+    uint  colorSpace;
+    float maskLowCut;
+    float maskHighCut;
+    uint  _pad0;
+} u;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= u.width || gid.y >= u.height) return;
+
+    int r = max(u.radius, 1);
+    int maxX = int(u.width) - 1;
+    int cx = int(gid.x);
+    int y = int(gid.y);
+
+    vec2 sum = vec2(0.0);
+    for (int dx = -r; dx <= r; ++dx) {
+        int sx = clamp(cx + dx, 0, maxX);
+        sum += imageLoad(inAB, ivec2(sx, y)).xy;
+    }
+    imageStore(outAB, ivec2(gid), vec4(sum / float(2 * r + 1), 0.0, 1.0));
+}

@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// Guided Filter Pass 1: Prepare per-pixel moments (I, p, I*I, I*p).
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform readonly  image2D   srcColor;
+layout(set = 0, binding = 1)          uniform sampler2D           coarseMask;
+layout(set = 0, binding = 2, rgba32f) uniform writeonly image2D   momentsOut;
+
+layout(std140, set = 0, binding = 3) uniform GuidedRefineUniforms {
+    uint  width;
+    uint  height;
+    int   radius;
+    float eps;
+    uint  colorSpace;   // 0 = sRGB, 1 = Linear sRGB, 2 = Linear Display P3, 3 = Linear AP1 (ACEScg)
+    float maskLowCut;
+    float maskHighCut;
+    uint  _pad0;
+} u;
+
+vec3 srgbToLinear(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
+}
+
+float computePerceptualGuide(vec3 rgb, uint cs) {
+    vec3 c = (cs == 0u) ? srgbToLinear(rgb) : max(rgb, vec3(0.0));
+    float y;
+    if (cs == 3u) {
+        y = dot(c, vec3(0.2722287, 0.6740818, 0.0536895));
+    } else if (cs == 2u) {
+        y = dot(c, vec3(0.2289746, 0.6917385, 0.0792869));
+    } else {
+        y = dot(c, vec3(0.2126729, 0.7151522, 0.0721750));
+    }
+    float l = pow(max(y, 0.0), 1.0 / 3.0);
+    if (l > 1.0) {
+        l = 1.0 + (l - 1.0) / (1.0 + (l - 1.0));
+    }
+    return l;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= u.width || gid.y >= u.height) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(u.width), float(u.height));
+    float I = computePerceptualGuide(imageLoad(srcColor, ivec2(gid)).rgb, u.colorSpace);
+    float p = clamp(texture(coarseMask, uv).r, 0.0, 1.0);
+
+    imageStore(momentsOut, ivec2(gid), vec4(I, p, I * I, I * p));
+}

@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+// Optional lightweight pass: packs R = refinedFaceSkin, G = bodySkinAllow (0 when absent)
+// into a 2-channel RG mask consumed by skin_retouch.comp while keeping guided_blur_v_apply's
+// R32Float output 100% compatible.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0)        uniform sampler2D refinedFaceSkin;
+layout(set = 0, binding = 1)        uniform sampler2D bodySkinMask;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D outMaskRG;
+
+layout(std140, set = 0, binding = 3) uniform GuidedPackRGUniforms {
+    uint width;        // Output RG mask width
+    uint height;       // Output RG mask height
+    uint hasBodyMask;  // 0 = G defaults to 0.0; 1 = sample bodySkinMask.r into G
+    uint _pad0;        // 16-byte alignment padding
+} u;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= u.width || gid.y >= u.height) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(u.width), float(u.height));
+    float faceSkin = clamp(texture(refinedFaceSkin, uv).r, 0.0, 1.0);
+    float bodySkin = (u.hasBodyMask != 0u)
+        ? clamp(texture(bodySkinMask, uv).r, 0.0, 1.0)
+        : 0.0;
+
+    imageStore(outMaskRG, ivec2(gid), vec4(faceSkin, bodySkin, 0.0, 1.0));
+}

@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: Apache-2.0
+// Skin Retouch Pass: Neutral Gray / Frequency Separation + Oklch Hue/Sat Unification + Shadow Lift.
+// Supports sRGB (0), Linear sRGB (1), Linear Display P3 (2), and Linear AP1 / ACEScg (3).
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0)          uniform sampler2D srcTex;
+layout(set = 0, binding = 1)          uniform sampler2D lowTex;
+layout(set = 0, binding = 2)          uniform sampler2D macroTex;
+// R: refined faceSkinMask (e.g. GuidedMaskRefine output), G: bodySkinAllowMask (neck/arms/torso)
+layout(set = 0, binding = 3)          uniform sampler2D skinMaskTex;
+layout(set = 0, binding = 4, rgba32f) uniform writeonly image2D dstTex;
+
+struct FaceSkinAnchor {
+    vec4 refLch;        // x = Oklch L_ref, y = C_ref, z = h_ref (rad), w = valid (0 or 1)
+    vec4 centerAndSize; // x = midX, y = midY, z = max(width, 0.04), w = max(height, 0.04)
+};
+
+layout(std140, set = 0, binding = 5) uniform SkinRetouchUniforms {
+    uint  tileWidth;
+    uint  tileHeight;
+    uint  fullWidth;
+    uint  fullHeight;
+    int   tileTop;
+    int   srcTop;
+    uint  srcHeight;
+    uint  colorSpace;     // 0 = sRGB, 1 = Linear sRGB, 2 = Linear Display P3, 3 = Linear AP1
+    uint  smoothMode;     // 0 = neutralGray, 1 = frequencySeparation
+    uint  faceAnchorCount;
+    float filterRadiusPx;
+    float hasLowFreq;
+    float smoothStrength;
+    float textureKeep;
+    float skinEven;
+    float skinSatEven;
+    float skinShadowLift;
+    float skinRosy;
+    float skinTone;
+    float _pad0;
+    vec4  refSkinChroma;
+} u;
+
+layout(std430, set = 0, binding = 6) readonly buffer FaceAnchorBuffer {
+    FaceSkinAnchor anchors[];
+};
+
+vec3 srgbToLinear(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
+}
+
+vec3 linearToSrgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return clamp(mix(hi, lo, lessThanEqual(c, vec3(0.0031308))), 0.0, 1.0);
+}
+
+vec3 toLinearSrgb(vec3 c, uint cs) {
+    if (cs == 0u) return srgbToLinear(c);
+    if (cs == 2u) {
+        return vec3(
+             1.2249402 * c.r - 0.2249402 * c.g,
+            -0.0420570 * c.r + 1.0420570 * c.g,
+            -0.0196376 * c.r - 0.0786360 * c.g + 1.0982736 * c.b
+        );
+    }
+    if (cs == 3u) {
+        return vec3(
+             1.7050510 * c.r - 0.6217921 * c.g - 0.0832589 * c.b,
+            -0.1302564 * c.r + 1.1408047 * c.g - 0.0105483 * c.b,
+            -0.0240034 * c.r - 0.1289690 * c.g + 1.1529723 * c.b
+        );
+    }
+    return c;
+}
+
+vec3 fromLinearSrgb(vec3 lin, uint cs) {
+    if (cs == 0u) return linearToSrgb(lin);
+    if (cs == 2u) {
+        return vec3(
+             0.8224620 * lin.r + 0.1775380 * lin.g,
+             0.0331942 * lin.r + 0.9668058 * lin.g,
+             0.0170826 * lin.r + 0.0723974 * lin.g + 0.9105199 * lin.b
+        );
+    }
+    if (cs == 3u) {
+        return vec3(
+             0.6130974 * lin.r + 0.3395231 * lin.g + 0.0473795 * lin.b,
+             0.0701937 * lin.r + 0.9163539 * lin.g + 0.0134524 * lin.b,
+             0.0206156 * lin.r + 0.1095698 * lin.g + 0.8698146 * lin.b
+        );
+    }
+    return lin;
+}
+
+float signedCbrt(float v) {
+    return (v == 0.0) ? 0.0 : (sign(v) * pow(abs(v), 1.0 / 3.0));
+}
+
+vec3 linearSrgbToOklab(vec3 lin) {
+    float l = 0.4122214708 * lin.r + 0.5363325363 * lin.g + 0.0514459929 * lin.b;
+    float m = 0.2119034982 * lin.r + 0.6806995451 * lin.g + 0.1073969566 * lin.b;
+    float s = 0.0883024619 * lin.r + 0.2817188376 * lin.g + 0.6299787005 * lin.b;
+    float l_ = signedCbrt(l);
+    float m_ = signedCbrt(m);
+    float s_ = signedCbrt(s);
+    return vec3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    );
+}
+
+vec3 oklabToLinearSrgb(vec3 lab) {
+    float l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+    float m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+    float s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+    return vec3(
+         4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    );
+}
+
+vec3 oklabToOutput(vec3 lab, uint cs) {
+    vec3 lin = oklabToLinearSrgb(lab);
+    if (cs == 3u) {
+        // Scene-referred Linear AP1 (ACEScg): preserve legal negative values and HDR (>1.0) headroom.
+        return fromLinearSrgb(lin, 3u);
+    }
+    if (cs == 0u) {
+        // Bounded gamma sRGB: equal-L, equal-hue chroma binary search into [0, 1].
+        if (any(lessThan(lin, vec3(0.0))) || any(greaterThan(lin, vec3(1.0)))) {
+            float lo = 0.0;
+            float hi = 1.0;
+            for (int i = 0; i < 8; ++i) {
+                float mid = 0.5 * (lo + hi);
+                vec3 cand = oklabToLinearSrgb(vec3(lab.x, lab.y * mid, lab.z * mid));
+                if (all(greaterThanEqual(cand, vec3(0.0))) && all(lessThanEqual(cand, vec3(1.0)))) lo = mid; else hi = mid;
+            }
+            lin = oklabToLinearSrgb(vec3(lab.x, lab.y * lo, lab.z * lo));
+        }
+        return linearToSrgb(lin);
+    }
+    // Linear sRGB (1) and Linear Display P3 (2): evaluate gamut in the target space and preserve HDR >1.0.
+    vec3 target = fromLinearSrgb(lin, cs);
+    if (any(lessThan(target, vec3(-1e-5)))) {
+        float lo = 0.0;
+        float hi = 1.0;
+        for (int i = 0; i < 8; ++i) {
+            float mid = 0.5 * (lo + hi);
+            vec3 candTarget = fromLinearSrgb(
+                oklabToLinearSrgb(vec3(lab.x, lab.y * mid, lab.z * mid)),
+                cs
+            );
+            if (all(greaterThanEqual(candTarget, vec3(-1e-5)))) lo = mid; else hi = mid;
+        }
+        target = fromLinearSrgb(
+            oklabToLinearSrgb(vec3(lab.x, lab.y * lo, lab.z * lo)),
+            cs
+        );
+    }
+    return max(target, vec3(0.0));
+}
+
+vec3 oklabToOklch(vec3 lab) {
+    float C = sqrt(lab.y * lab.y + lab.z * lab.z);
+    float h = (C > 1e-5) ? atan(lab.z, lab.y) : 0.0;
+    return vec3(lab.x, C, h);
+}
+
+vec3 oklchToOklab(vec3 lch) {
+    return vec3(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z));
+}
+
+float wrapAnglePi(float a) {
+    const float PI = 3.14159265;
+    const float TWO_PI = 6.28318531;
+    a = mod(a + PI, TWO_PI);
+    return a - PI;
+}
+
+float skinChromaWeightSrgb(vec3 rgb) {
+    vec3 c = clamp(rgb, 0.0, 1.0);
+    float y  =  0.2990 * c.r + 0.5870 * c.g + 0.1140 * c.b;
+    float cb = -0.1687 * c.r - 0.3313 * c.g + 0.5000 * c.b + 0.5;
+    float cr =  0.5000 * c.r - 0.4187 * c.g - 0.0813 * c.b + 0.5;
+    float wY  = smoothstep(0.025, 0.11, y) * (1.0 - smoothstep(0.99, 1.08, y));
+    float wCb = smoothstep(0.30, 0.37, cb) * (1.0 - smoothstep(0.52, 0.58, cb));
+    float wCr = smoothstep(0.49, 0.535, cr) * (1.0 - smoothstep(0.73, 0.80, cr));
+    float specRelax = smoothstep(0.72, 0.92, y);
+    float warmBias = mix(smoothstep(-0.05, 0.025, c.r - c.b), 1.0, specRelax);
+    return clamp(wY * wCb * wCr * warmBias, 0.0, 1.0);
+}
+
+float oklabAdaptiveSkinWeight(vec3 col, vec4 refLch, uint cs, bool strictBody) {
+    vec3 linSrgb = toLinearSrgb(col, cs);
+    vec3 srgbEst = linearToSrgb(linSrgb);
+    float ycbcrW = skinChromaWeightSrgb(srgbEst);
+    if (refLch.w < 0.5) {
+        return strictBody ? 0.0 : ycbcrW;
+    }
+    vec3 lch = oklabToOklch(linearSrgbToOklab(linSrgb));
+    float L = lch.x;
+    float C = lch.y;
+    float dh = abs(wrapAnglePi(lch.z - refLch.z));
+    float dC = abs(C - refLch.y);
+    float dL = abs(L - refLch.x);
+
+    if (strictBody) {
+        float wL = smoothstep(0.18, 0.30, L) * (1.0 - smoothstep(0.95, 1.05, L))
+                 * (1.0 - smoothstep(0.28, 0.48, dL));
+        float wH = 1.0 - smoothstep(0.18, 0.42, dh);
+        float wC = smoothstep(0.014, 0.032, C) * (1.0 - smoothstep(0.055, 0.115, dC));
+        return clamp(wL * wH * wC * smoothstep(0.15, 0.55, ycbcrW), 0.0, 1.0);
+    } else {
+        float specRelax = smoothstep(0.76, 0.94, L);
+        float wL = smoothstep(0.08, 0.20, L);
+        float wH = mix(1.0 - smoothstep(0.32, 0.72, dh), 1.0, specRelax);
+        float wC = mix(1.0 - smoothstep(0.085, 0.175, dC), 1.0, specRelax);
+        float okW = clamp(wL * wH * wC, 0.0, 1.0);
+        return max(ycbcrW, okW * 0.92);
+    }
+}
+
+vec4 resolveSkinAnchor(vec2 uvFull) {
+    if (u.faceAnchorCount == 0u) return u.refSkinChroma;
+    if (u.faceAnchorCount == 1u) return anchors[0].refLch;
+    float bestD2 = 1e9;
+    vec4 bestRef = vec4(0.0);
+    for (uint i = 0u; i < u.faceAnchorCount; ++i) {
+        FaceSkinAnchor a = anchors[i];
+        float dx = (uvFull.x - a.centerAndSize.x) / max(a.centerAndSize.z, 0.04);
+        float dy = (uvFull.y - a.centerAndSize.y) / max(a.centerAndSize.w, 0.04);
+        float dyEff = (dy > 0.0) ? (dy * 0.55) : dy;
+        float d2 = dx * dx + dyEff * dyEff;
+        if (d2 < bestD2) {
+            bestD2 = d2;
+            bestRef = a.refLch;
+        }
+    }
+    return bestRef;
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= u.tileWidth || gid.y >= u.tileHeight) return;
+
+    float globalX = float(gid.x) + 0.5;
+    float globalY = float(u.tileTop + int(gid.y)) + 0.5;
+    vec2 uvFull = vec2(globalX / float(u.fullWidth), globalY / float(u.fullHeight));
+
+    float srcY = float((u.tileTop - u.srcTop) + int(gid.y)) + 0.5;
+    vec2 srcUV = vec2(globalX / float(u.tileWidth), srcY / float(u.srcHeight));
+    vec2 tileUV = vec2(globalX / float(u.tileWidth), (float(gid.y) + 0.5) / float(u.tileHeight));
+
+    vec4 origRGBA = texture(srcTex, srcUV);
+    bool hasAnyEffect = (u.smoothStrength > 0.001) || (u.skinEven > 0.001) ||
+                        (u.skinSatEven > 0.001) || (u.skinShadowLift > 0.001) ||
+                        (u.skinRosy > 0.001) || (abs(u.skinTone) > 0.001);
+    if (!hasAnyEffect) {
+        imageStore(dstTex, ivec2(gid), origRGBA);
+        return;
+    }
+
+    vec3 orig = origRGBA.rgb;
+    vec2 maskRG = texture(skinMaskTex, uvFull).rg;
+    float skinMask = maskRG.r;
+    float bodySkinAllow = maskRG.g;
+
+    if (max(skinMask, bodySkinAllow) <= 0.001) {
+        imageStore(dstTex, ivec2(gid), origRGBA);
+        return;
+    }
+
+    vec4 skinRef = resolveSkinAnchor(uvFull);
+    float faceSkinW = (skinMask > 0.001) ? (skinMask * oklabAdaptiveSkinWeight(orig, skinRef, u.colorSpace, false)) : 0.0;
+    float bodySkinW = (bodySkinAllow > 0.001) ? (bodySkinAllow * oklabAdaptiveSkinWeight(orig, skinRef, u.colorSpace, true)) : 0.0;
+    float effSkin = max(faceSkinW, bodySkinW);
+
+    if (effSkin <= 0.001) {
+        imageStore(dstTex, ivec2(gid), origRGBA);
+        return;
+    }
+
+    vec3 color = orig;
+    vec3 low = (u.hasLowFreq > 0.5) ? texture(lowTex, tileUV).rgb : orig;
+    vec3 macroLow = (u.hasLowFreq > 0.5) ? texture(macroTex, tileUV).rgb : orig;
+
+    // 1. Skin Smoothing: Neutral Gray (Dodge & Burn) or Frequency Separation
+    if (effSkin * u.smoothStrength > 0.001) {
+        float amt = clamp(effSkin * u.smoothStrength, 0.0, 1.0);
+        if (u.smoothMode == 0u) {
+            vec3 finePores = orig - low;
+            vec3 midUneven = low - macroLow;
+            float poreKeep = mix(0.62, 1.0, clamp(u.textureKeep, 0.0, 1.0));
+            vec3 dodgeBurn = macroLow + midUneven * (1.0 - amt * 0.82) + finePores * poreKeep;
+            if (u.colorSpace == 0u) dodgeBurn = clamp(dodgeBurn, 0.0, 1.0);
+            color = mix(color, dodgeBurn, amt);
+        } else {
+            vec3 high = orig - low;
+            vec3 recomposed = low + high * clamp(u.textureKeep, 0.0, 1.0);
+            if (u.colorSpace == 0u) recomposed = clamp(recomposed, 0.0, 1.0);
+            color = mix(color, recomposed, amt);
+        }
+    }
+
+    // 2. Oklch Hue Unification
+    if (effSkin * u.skinEven > 0.001) {
+        float amt = clamp(effSkin * u.skinEven, 0.0, 1.0);
+        vec3 lch = oklabToOklch(linearSrgbToOklab(toLinearSrgb(color, u.colorSpace)));
+        float hRef = (skinRef.w > 0.5)
+            ? skinRef.z
+            : oklabToOklch(linearSrgbToOklab(toLinearSrgb(macroLow, u.colorSpace))).z;
+        float dh = wrapAnglePi(hRef - lch.z);
+        float absDh = abs(dh);
+        float excess = max(0.0, absDh - 0.035);
+        if (excess > 1e-4) {
+            float outlierBoost = smoothstep(0.0, 0.26, excess);
+            float pull = excess * clamp(amt * (0.48 + 0.44 * outlierBoost), 0.0, 0.94);
+            lch.z = lch.z + ((dh >= 0.0) ? pull : -pull);
+            color = oklabToOutput(oklchToOklab(lch), u.colorSpace);
+        }
+    }
+
+    // 3. Oklch Luminance-Aware Saturation Unification
+    if (effSkin * u.skinSatEven > 0.001) {
+        float amt = clamp(effSkin * u.skinSatEven, 0.0, 1.0);
+        vec3 lch = oklabToOklch(linearSrgbToOklab(toLinearSrgb(color, u.colorSpace)));
+        vec3 macroLch = oklabToOklch(linearSrgbToOklab(toLinearSrgb(macroLow, u.colorSpace)));
+        float LRef = (skinRef.w > 0.5) ? skinRef.x : macroLch.x;
+        float CRef = (skinRef.w > 0.5) ? skinRef.y : macroLch.y;
+        float lumaEnv = smoothstep(0.16, 0.44, lch.x) * (1.0 - 0.65 * smoothstep(0.76, 0.96, lch.x));
+        float refEnv = max(0.25, smoothstep(0.16, 0.44, LRef) * (1.0 - 0.65 * smoothstep(0.76, 0.96, LRef)));
+        float cTarget = CRef * (lumaEnv / refEnv);
+        float dC = cTarget - lch.y;
+        float excessC = max(0.0, abs(dC) - 0.006);
+        if (excessC > 1e-4) {
+            if (dC > 0.0 && lch.y < 0.014 && skinRef.w > 0.5) {
+                float grayW = 1.0 - smoothstep(0.003, 0.014, lch.y);
+                lch.z = lch.z + wrapAnglePi(skinRef.z - lch.z) * grayW * amt;
+            }
+            float rate = (dC < 0.0) ? 0.80 : 0.62;
+            float shift = excessC * clamp(amt * rate, 0.0, 0.88);
+            lch.y = max(0.0, lch.y + ((dC >= 0.0) ? shift : -shift));
+            color = oklabToOutput(oklchToOklab(lch), u.colorSpace);
+        }
+    }
+
+    // 4. Low-Frequency Skin Shadow Softening
+    if (effSkin * u.skinShadowLift > 0.001) {
+        float amt = clamp(effSkin * u.skinShadowLift, 0.0, 1.0);
+        float macroL = linearSrgbToOklab(toLinearSrgb(macroLow, u.colorSpace)).x;
+        float refL = (skinRef.w > 0.5) ? skinRef.x : 0.68;
+        float shadowDeficit = max(0.0, refL - macroL);
+        if (shadowDeficit > 0.01) {
+            vec3 lab = linearSrgbToOklab(toLinearSrgb(color, u.colorSpace));
+            float shadowGate = smoothstep(0.15, 0.36, macroL);
+            float liftL = clamp(shadowDeficit * 0.42 * amt * shadowGate, 0.0, 0.14);
+            lab.x = lab.x + liftL;
+            if (u.colorSpace == 0u) lab.x = min(0.98, lab.x);
+            float chromaScale = 1.0 - 0.25 * liftL;
+            lab.y *= chromaScale;
+            lab.z *= chromaScale;
+            color = oklabToOutput(lab, u.colorSpace);
+        }
+    }
+
+    // 5. Optional Skin Rosy & Skin Tone Brightness (in Oklab space for linear/AP1 consistency)
+    if (effSkin * u.skinRosy > 0.001 || (effSkin > 0.001 && abs(u.skinTone) > 0.001)) {
+        vec3 lab = linearSrgbToOklab(toLinearSrgb(color, u.colorSpace));
+        float midCurve = smoothstep(0.18, 0.45, lab.x) * (1.0 - smoothstep(0.78, 0.98, lab.x));
+        if (u.skinRosy > 0.001) {
+            float amt = clamp(effSkin * u.skinRosy, 0.0, 1.0);
+            lab.y += 0.022 * amt * (0.35 + 0.65 * midCurve);
+            lab.z += 0.004 * amt * (0.35 + 0.65 * midCurve);
+        }
+        if (abs(u.skinTone) > 0.001) {
+            float amt = effSkin * u.skinTone;
+            lab.x = max(0.0, lab.x + amt * 0.09 * (0.35 + 0.65 * midCurve));
+        }
+        color = oklabToOutput(lab, u.colorSpace);
+    }
+
+    if (u.colorSpace == 0u) color = clamp(color, 0.0, 1.0);
+    imageStore(dstTex, ivec2(gid), vec4(color, origRGBA.a));
+}

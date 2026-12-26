@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+// Skin Filter Pass 2 (Vertical): 2-pass separable Oklab edge-preserving low + macroLow filter.
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0)          uniform sampler2D srcTex;
+layout(set = 0, binding = 1)          uniform sampler2D lowHTex;
+layout(set = 0, binding = 2)          uniform sampler2D macroHTex;
+layout(set = 0, binding = 3, rgba32f) uniform writeonly image2D dstLowTex;
+layout(set = 0, binding = 4, rgba32f) uniform writeonly image2D dstMacroTex;
+
+layout(std140, set = 0, binding = 5) uniform SkinRetouchUniforms {
+    uint  tileWidth;
+    uint  tileHeight;
+    uint  fullWidth;
+    uint  fullHeight;
+    int   tileTop;
+    int   srcTop;
+    uint  srcHeight;
+    uint  colorSpace;
+    uint  smoothMode;
+    uint  faceAnchorCount;
+    float filterRadiusPx;
+    float hasLowFreq;
+    float smoothStrength;
+    float textureKeep;
+    float skinEven;
+    float skinSatEven;
+    float skinShadowLift;
+    float skinRosy;
+    float skinTone;
+    float _pad0;
+    vec4  refSkinChroma;
+} u;
+
+vec3 srgbToLinear(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
+}
+
+vec3 toLinearSrgb(vec3 c, uint cs) {
+    if (cs == 0u) return srgbToLinear(c);
+    if (cs == 2u) {
+        return vec3(
+             1.2249402 * c.r - 0.2249402 * c.g,
+            -0.0420570 * c.r + 1.0420570 * c.g,
+            -0.0196376 * c.r - 0.0786360 * c.g + 1.0982736 * c.b
+        );
+    }
+    if (cs == 3u) {
+        return vec3(
+             1.7050510 * c.r - 0.6217921 * c.g - 0.0832589 * c.b,
+            -0.1302564 * c.r + 1.1408047 * c.g - 0.0105483 * c.b,
+            -0.0240034 * c.r - 0.1289690 * c.g + 1.1529723 * c.b
+        );
+    }
+    return c;
+}
+
+float signedCbrt(float v) {
+    return (v == 0.0) ? 0.0 : (sign(v) * pow(abs(v), 1.0 / 3.0));
+}
+
+vec3 inputToOklab(vec3 c, uint cs) {
+    vec3 lin = toLinearSrgb(c, cs);
+    float l = 0.4122214708 * lin.r + 0.5363325363 * lin.g + 0.0514459929 * lin.b;
+    float m = 0.2119034982 * lin.r + 0.6806995451 * lin.g + 0.1073969566 * lin.b;
+    float s = 0.0883024619 * lin.r + 0.2817188376 * lin.g + 0.6299787005 * lin.b;
+    float l_ = signedCbrt(l);
+    float m_ = signedCbrt(m);
+    float s_ = signedCbrt(s);
+    return vec3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    );
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= u.tileWidth || gid.y >= u.tileHeight) return;
+
+    vec2 texel = vec2(1.0 / float(u.tileWidth), 1.0 / float(u.srcHeight));
+    float srcY = float((u.tileTop - u.srcTop) + int(gid.y)) + 0.5;
+    vec2 uv = vec2((float(gid.x) + 0.5) * texel.x, srcY * texel.y);
+
+    vec3 centerGuide = texture(srcTex, uv).rgb;
+    vec3 centerLab = inputToOklab(centerGuide, u.colorSpace);
+    vec3 centerLowH = texture(lowHTex, uv).rgb;
+    vec3 centerMacroH = texture(macroHTex, uv).rgb;
+
+    float rad = max(1.5, u.filterRadiusPx);
+    float stepLow = rad / 5.0;
+    float invSpaceLow = 1.0 / (2.0 * (rad * 0.55) * (rad * 0.55));
+    float invLabLow = 1.0 / (2.0 * 0.072 * 0.072);
+
+    vec3 lowAcc = centerLowH;
+    float lowWSum = 1.0;
+    for (int k = -5; k <= 5; ++k) {
+        if (k == 0) continue;
+        float dy = float(k) * stepLow;
+        vec2 sUV = clamp(uv + vec2(0.0, dy * texel.y), vec2(0.0), vec2(1.0));
+        vec3 gCol = texture(srcTex, sUV).rgb;
+        vec3 dLab = inputToOklab(gCol, u.colorSpace) - centerLab;
+        float labDist2 = dLab.x * dLab.x + 1.96 * (dLab.y * dLab.y + dLab.z * dLab.z);
+        float w = exp(-(dy * dy) * invSpaceLow - labDist2 * invLabLow);
+        lowAcc += texture(lowHTex, sUV).rgb * w;
+        lowWSum += w;
+    }
+    imageStore(dstLowTex, ivec2(gid), vec4(lowAcc / max(lowWSum, 1e-5), 1.0));
+
+    float macroRad = rad * 2.15;
+    float stepMacro = macroRad / 6.0;
+    float invSpaceMacro = 1.0 / (2.0 * (macroRad * 0.58) * (macroRad * 0.58));
+    float invLabMacro = 1.0 / (2.0 * 0.135 * 0.135);
+
+    vec3 macroAcc = centerMacroH;
+    float macroWSum = 1.0;
+    for (int k = -6; k <= 6; ++k) {
+        if (k == 0) continue;
+        float dy = float(k) * stepMacro;
+        vec2 sUV = clamp(uv + vec2(0.0, dy * texel.y), vec2(0.0), vec2(1.0));
+        vec3 gCol = texture(srcTex, sUV).rgb;
+        vec3 dLab = inputToOklab(gCol, u.colorSpace) - centerLab;
+        float labDist2 = dLab.x * dLab.x + 1.96 * (dLab.y * dLab.y + dLab.z * dLab.z);
+        float w = exp(-(dy * dy) * invSpaceMacro - labDist2 * invLabMacro);
+        macroAcc += texture(macroHTex, sUV).rgb * w;
+        macroWSum += w;
+    }
+    imageStore(dstMacroTex, ivec2(gid), vec4(macroAcc / max(macroWSum, 1e-5), 1.0));
+}
